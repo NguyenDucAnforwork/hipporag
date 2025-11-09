@@ -39,14 +39,14 @@ logger = logging.getLogger(__name__)
 class HippoRAG:
 
     def __init__(self,
-                 global_config=None,
-                 save_dir=None,
-                 llm_model_name=None,
-                 llm_base_url=None,
-                 embedding_model_name=None,
-                 embedding_base_url=None,
-                 azure_endpoint=None,
-                 azure_embedding_endpoint=None):
+                global_config=None,
+                save_dir=None,
+                llm_model_name=None,
+                llm_base_url=None,
+                embedding_model_name=None,
+                embedding_base_url=None,
+                azure_endpoint=None,
+                azure_embedding_endpoint=None):
         """
         Initializes an instance of the class and its related components.
 

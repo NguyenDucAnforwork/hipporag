@@ -67,12 +67,17 @@ class HippoRAGVisualizer:
             self._load_from_directory(working_dir)
         else:
             raise ValueError("Phải provide hipporag_instance hoặc working_dir")
+        
+        # Build node ID to readable name mapping
+        self._build_node_name_mapping()
             
         # Statistics
         self.stats = self._compute_statistics()
         
     def _load_from_directory(self, working_dir: str):
         """Load graph và stores từ working directory"""
+        from .embedding_store import EmbeddingStore
+        
         graph_path = os.path.join(working_dir, "graph.pickle")
         
         if not os.path.exists(graph_path):
@@ -81,8 +86,152 @@ class HippoRAGVisualizer:
         logger.info(f"Loading graph from {graph_path}")
         self.graph = ig.Graph.Read_Pickle(graph_path)
         
-        # Load stores nếu cần
-        # TODO: Implement loading embedding stores if needed
+        # Load embedding stores
+        try:
+            # Dummy embedding model (chỉ để load data, không dùng để encode)
+            class DummyEmbeddingModel:
+                def batch_encode(self, texts):
+                    return [[0.0] * 768] * len(texts)
+            
+            dummy_model = DummyEmbeddingModel()
+            
+            self.entity_store = EmbeddingStore(
+                dummy_model,
+                os.path.join(working_dir, "entity_embeddings"),
+                32, 'entity'
+            )
+            self.chunk_store = EmbeddingStore(
+                dummy_model,
+                os.path.join(working_dir, "chunk_embeddings"),
+                32, 'chunk'
+            )
+            self.fact_store = EmbeddingStore(
+                dummy_model,
+                os.path.join(working_dir, "fact_embeddings"),
+                32, 'fact'
+            )
+            logger.info("Loaded embedding stores successfully")
+        except Exception as e:
+            logger.warning(f"Could not load embedding stores: {e}")
+            self.entity_store = None
+            self.chunk_store = None
+            self.fact_store = None
+    
+    def _build_node_name_mapping(self):
+        """Tạo mapping từ node ID sang tên readable"""
+        self.node_id_to_readable_name = {}
+        self.node_id_to_full_content = {}
+        
+        # Map entity nodes
+        if self.entity_store:
+            for entity_id in self.entity_store.get_all_ids():
+                try:
+                    row = self.entity_store.get_row(entity_id)
+                    content = row['content']
+                    # Lấy tên gốc (loại bỏ preprocessing nếu có)
+                    readable_name = content[:50]  # Giới hạn 50 ký tự
+                    self.node_id_to_readable_name[entity_id] = f"[Entity] {readable_name}"
+                    self.node_id_to_full_content[entity_id] = content
+                except Exception as e:
+                    self.node_id_to_readable_name[entity_id] = entity_id[:20]
+        
+        # Map chunk nodes  
+        if self.chunk_store:
+            for chunk_id in self.chunk_store.get_all_ids():
+                try:
+                    row = self.chunk_store.get_row(chunk_id)
+                    content = row['content']
+                    # Lấy 100 ký tự đầu
+                    preview = content[:100].replace('\n', ' ')
+                    self.node_id_to_readable_name[chunk_id] = f"[Chunk] {preview}..."
+                    self.node_id_to_full_content[chunk_id] = content
+                except Exception as e:
+                    self.node_id_to_readable_name[chunk_id] = chunk_id[:20]
+        
+        logger.info(f"Built node name mapping for {len(self.node_id_to_readable_name)} nodes")
+    
+    def get_readable_node_name(self, node_id: str, max_length: int = 60) -> str:
+        """Lấy tên readable của node"""
+        if node_id in self.node_id_to_readable_name:
+            name = self.node_id_to_readable_name[node_id]
+            if len(name) > max_length:
+                return name[:max_length] + "..."
+            return name
+        return node_id[:20] + "..."
+    
+    def extract_query_relevant_nodes(self, query_solution) -> Tuple[Set[str], Set[Tuple[str, str]]]:
+        """
+        Extract nodes và edges relevant với query từ QuerySolution
+        
+        Parameters:
+        -----------
+        query_solution: QuerySolution hoặc dict
+            Query solution từ HippoRAG.qa() hoặc similar structure
+            
+        Returns:
+        --------
+        Tuple[Set[str], Set[Tuple[str, str]]]:
+            (highlight_nodes, highlight_edges)
+            - highlight_nodes: Set các node IDs relevant với query
+            - highlight_edges: Set các edge tuples relevant với query
+        """
+        highlight_nodes = set()
+        highlight_edges = set()
+        
+        # Extract from query_solution structure
+        if hasattr(query_solution, '__dict__'):
+            solution_dict = query_solution.__dict__
+        else:
+            solution_dict = query_solution
+            
+        # 1. Extract từ named_entities (entities trong query)
+        if 'named_entities' in solution_dict:
+            for entity in solution_dict['named_entities']:
+                if isinstance(entity, str):
+                    highlight_nodes.add(entity)
+                elif isinstance(entity, dict) and 'id' in entity:
+                    highlight_nodes.add(entity['id'])
+        
+        # 2. Extract từ extracted_passages (chunks được retrieve)
+        if 'extracted_passages' in solution_dict:
+            passages = solution_dict['extracted_passages']
+            if isinstance(passages, list):
+                for passage in passages:
+                    if isinstance(passage, str):
+                        highlight_nodes.add(passage)
+                    elif isinstance(passage, dict):
+                        if 'id' in passage:
+                            highlight_nodes.add(passage['id'])
+                        if 'chunk_id' in passage:
+                            highlight_nodes.add(passage['chunk_id'])
+        
+        # 3. Extract từ retrieved_docs (similar to passages)
+        if 'retrieved_docs' in solution_dict:
+            for doc in solution_dict['retrieved_docs']:
+                if isinstance(doc, str):
+                    highlight_nodes.add(doc)
+                elif isinstance(doc, dict) and 'id' in doc:
+                    highlight_nodes.add(doc['id'])
+        
+        # 4. Extract edges connecting highlighted nodes
+        for node in highlight_nodes:
+            try:
+                node_idx = self.graph.vs.find(name=node).index
+                # Get all edges connected to this node
+                incident_edges = self.graph.incident(node_idx)
+                for edge_idx in incident_edges:
+                    edge = self.graph.es[edge_idx]
+                    source = self.graph.vs[edge.source]['name']
+                    target = self.graph.vs[edge.target]['name']
+                    # Only highlight if both nodes are in highlight set
+                    if source in highlight_nodes and target in highlight_nodes:
+                        highlight_edges.add((source, target))
+            except ValueError:
+                # Node không tồn tại trong graph
+                continue
+        
+        logger.info(f"Extracted {len(highlight_nodes)} relevant nodes and {len(highlight_edges)} relevant edges from query")
+        return highlight_nodes, highlight_edges
         
     def _compute_statistics(self) -> Dict:
         """Tính toán statistics của graph"""
@@ -118,7 +267,9 @@ class HippoRAGVisualizer:
                           max_depth: int = 2,
                           output_file: Optional[str] = None,
                           interactive: bool = True,
-                          layout: str = 'kamada_kawai'):
+                          layout: str = 'kamada_kawai',
+                          highlight_nodes: Optional[Set[str]] = None,
+                          highlight_edges: Optional[Set[Tuple[str, str]]] = None):
         """
         Visualize subgraph xung quanh các center nodes
         
@@ -134,6 +285,10 @@ class HippoRAGVisualizer:
             Nếu True, tạo interactive HTML visualization
         layout: str
             Layout algorithm: 'kamada_kawai', 'fr', 'circle', 'tree'
+        highlight_nodes: Set[str]
+            Set các node IDs để highlight (cho query-relevant nodes)
+        highlight_edges: Set[Tuple[str, str]]
+            Set các edge tuples để highlight
         """
         # Get subgraph
         node_indices = self._get_neighborhood(center_nodes, max_depth)
@@ -142,7 +297,10 @@ class HippoRAGVisualizer:
         logger.info(f"Subgraph: {len(node_indices)} nodes, {subgraph.ecount()} edges")
         
         if interactive and PLOTLY_AVAILABLE:
-            self._visualize_interactive_plotly(subgraph, center_nodes, output_file, layout)
+            self._visualize_interactive_plotly(
+                subgraph, center_nodes, output_file, layout,
+                highlight_nodes, highlight_edges
+            )
         else:
             self._visualize_matplotlib(subgraph, center_nodes, output_file, layout)
             
@@ -178,7 +336,9 @@ class HippoRAGVisualizer:
                              graph: ig.Graph, 
                              center_nodes: List[str],
                              output_file: Optional[str],
-                             layout: str):
+                             layout: str,
+                             highlight_nodes: Optional[Set[str]] = None,
+                             highlight_edges: Optional[Set[Tuple[str, str]]] = None):
         """Visualize sử dụng matplotlib"""
         # Convert to NetworkX for better visualization
         nx_graph = self._igraph_to_networkx(graph)
@@ -196,14 +356,27 @@ class HippoRAGVisualizer:
         else:
             pos = nx.spring_layout(nx_graph)
             
+        # Initialize highlight sets if None
+        if highlight_nodes is None:
+            highlight_nodes = set()
+        if highlight_edges is None:
+            highlight_edges = set()
+            
         # Determine node types và colors
         node_colors = []
         node_sizes = []
         
         for node in nx_graph.nodes():
+            # Check if highlighted (query-relevant)
+            if node in highlight_nodes:
+                color = '#FFD700'  # Gold for query-relevant
+                size = 1500
+            # Highlight center nodes
+            elif node in center_nodes:
+                color = '#FFA500'  # Orange for center
+                size = 1300
             # Determine if entity or passage based on naming convention
-            # Entity nodes usually have 'entity-' prefix from embedding_store
-            if node.startswith('entity-'):
+            elif node.startswith('entity-'):
                 color = '#FF6B6B'  # Red for entities
                 size = 800
             elif node.startswith('chunk-'):
@@ -213,35 +386,52 @@ class HippoRAGVisualizer:
                 color = '#95E1D3'  # Light green for other
                 size = 600
                 
-            # Highlight center nodes
-            if node in center_nodes:
-                color = '#FFD700'  # Gold for center
-                size = 1500
-                
             node_colors.append(color)
             node_sizes.append(size)
             
-        # Draw network
-        nx.draw_networkx_nodes(nx_graph, pos, 
-                              node_color=node_colors,
-                              node_size=node_sizes,
-                              alpha=0.8,
-                              ax=ax)
-        
+        # Separate regular and highlighted edges
+        regular_edges = []
+        highlighted_edges = []
+        for edge in nx_graph.edges():
+            if edge in highlight_edges or (edge[1], edge[0]) in highlight_edges:
+                highlighted_edges.append(edge)
+            else:
+                regular_edges.append(edge)
+            
+        # Draw network - regular edges first
         nx.draw_networkx_edges(nx_graph, pos,
+                              edgelist=regular_edges,
                               edge_color='gray',
                               alpha=0.3,
                               arrows=True,
                               arrowsize=10,
                               ax=ax)
         
+        # Draw highlighted edges
+        if highlighted_edges:
+            nx.draw_networkx_edges(nx_graph, pos,
+                                  edgelist=highlighted_edges,
+                                  edge_color='#FFD700',
+                                  alpha=0.8,
+                                  width=2.0,
+                                  arrows=True,
+                                  arrowsize=15,
+                                  ax=ax)
+        
+        # Draw nodes on top
+        nx.draw_networkx_nodes(nx_graph, pos, 
+                              node_color=node_colors,
+                              node_size=node_sizes,
+                              alpha=0.8,
+                              ax=ax)
+        
         # Draw labels for important nodes
         labels = {}
         for node in nx_graph.nodes():
-            if node in center_nodes or nx_graph.degree(node) > 5:
-                # Truncate long labels
-                label = node.split('-')[-1][:20]
-                labels[node] = label
+            if node in center_nodes or node in highlight_nodes or nx_graph.degree(node) > 5:
+                # Use readable name if available
+                readable_name = self.get_readable_node_name(node, max_length=25)
+                labels[node] = readable_name
                 
         nx.draw_networkx_labels(nx_graph, pos, labels,
                                font_size=8,
@@ -251,8 +441,9 @@ class HippoRAGVisualizer:
         # Legend
         entity_patch = mpatches.Patch(color='#FF6B6B', label='Entities')
         passage_patch = mpatches.Patch(color='#4ECDC4', label='Passages')
-        center_patch = mpatches.Patch(color='#FFD700', label='Center Nodes')
-        ax.legend(handles=[entity_patch, passage_patch, center_patch], 
+        center_patch = mpatches.Patch(color='#FFA500', label='Center Nodes')
+        highlight_patch = mpatches.Patch(color='#FFD700', label='Query-Relevant')
+        ax.legend(handles=[entity_patch, passage_patch, center_patch, highlight_patch], 
                  loc='upper right', fontsize=12)
         
         ax.set_title(f'HippoRAG Knowledge Graph Visualization\n'
@@ -272,9 +463,12 @@ class HippoRAGVisualizer:
                                      graph: ig.Graph,
                                      center_nodes: List[str],
                                      output_file: Optional[str],
-                                     layout: str):
-        """Tạo interactive visualization với Plotly"""
+                                     layout: str,
+                                     highlight_nodes: Optional[Set[str]] = None,
+                                     highlight_edges: Optional[Set[Tuple[str, str]]] = None):
+        """Tạo interactive visualization với Plotly - Support large graphs"""
         # Get layout
+        logger.info(f"Computing layout for {graph.vcount()} nodes...")
         if layout == 'kamada_kawai':
             layout_algo = graph.layout_kamada_kawai()
         elif layout == 'fr':
@@ -291,6 +485,9 @@ class HippoRAGVisualizer:
         # Create edges trace
         edge_x = []
         edge_y = []
+        edge_widths = []
+        edge_colors = []
+        edge_hover_text = []
         
         for edge in graph.es:
             source = graph.vs[edge.source]['name']
@@ -302,18 +499,41 @@ class HippoRAGVisualizer:
             edge_x.extend([x0, x1, None])
             edge_y.extend([y0, y1, None])
             
+            # Check if edge is highlighted
+            is_highlighted = False
+            if highlight_edges:
+                if (source, target) in highlight_edges or (target, source) in highlight_edges:
+                    is_highlighted = True
+            
+            # Edge weight/color
+            weight = edge.get('weight', 1.0)
+            if is_highlighted:
+                edge_colors.extend(['#FF0000', '#FF0000', None])  # Red for highlighted
+                edge_widths.extend([3, 3, None])
+            else:
+                edge_colors.extend(['#888', '#888', None])
+                edge_widths.extend([weight * 0.5, weight * 0.5, None])
+            
+            # Hover info
+            source_name = self.get_readable_node_name(source, 40)
+            target_name = self.get_readable_node_name(target, 40)
+            hover_info = f"{source_name} → {target_name}<br>Weight: {weight:.2f}"
+            edge_hover_text.append(hover_info)
+            
         edge_trace = go.Scatter(
             x=edge_x, y=edge_y,
             line=dict(width=0.5, color='#888'),
             hoverinfo='none',
             mode='lines',
-            name='Edges'
+            name='Edges',
+            showlegend=False
         )
         
         # Create nodes trace
         node_x = []
         node_y = []
         node_text = []
+        node_hover_text = []
         node_color = []
         node_size = []
         
@@ -324,68 +544,147 @@ class HippoRAGVisualizer:
             node_x.append(x)
             node_y.append(y)
             
+            # Readable name
+            readable_name = self.get_readable_node_name(name, 60)
+            node_text.append(readable_name)
+            
             # Node info
             degree = graph.degree(v.index)
-            node_text.append(f"Node: {name[:50]}<br>Degree: {degree}")
+            full_content = self.node_id_to_full_content.get(name, name)
             
-            # Color based on type
-            if name.startswith('entity-'):
-                color = '#FF6B6B'
-                size = 10
+            hover_info = f"<b>{readable_name}</b><br>"
+            hover_info += f"Degree: {degree}<br>"
+            hover_info += f"Type: {'Entity' if name.startswith('entity-') else 'Chunk'}<br>"
+            hover_info += f"Content: {full_content[:200]}..."
+            node_hover_text.append(hover_info)
+            
+            # Check if node is highlighted
+            is_highlighted = highlight_nodes and name in highlight_nodes
+            is_center = name in center_nodes
+            
+            # Color based on type and highlight status
+            if is_highlighted:
+                color = '#FFD700'  # Gold for query-relevant
+                size = 25
+            elif is_center:
+                color = '#FF6B6B'  # Red for center
+                size = 20
+            elif name.startswith('entity-'):
+                color = '#4ECDC4'  # Teal for entities
+                size = 12
             elif name.startswith('chunk-'):
-                color = '#4ECDC4'
+                color = '#95E1D3'  # Light green for chunks
                 size = 15
             else:
-                color = '#95E1D3'
-                size = 8
-                
-            if name in center_nodes:
-                color = '#FFD700'
-                size = 20
+                color = '#E0E0E0'  # Gray for other
+                size = 10
                 
             node_color.append(color)
             node_size.append(size)
             
         node_trace = go.Scatter(
             x=node_x, y=node_y,
-            mode='markers',
+            mode='markers+text',
             hoverinfo='text',
             text=node_text,
+            hovertext=node_hover_text,
+            textposition="top center",
+            textfont=dict(size=8),
             marker=dict(
                 size=node_size,
                 color=node_color,
-                line=dict(width=1, color='white')
+                line=dict(width=1, color='white'),
+                opacity=0.9
             ),
-            name='Nodes'
+            name='Nodes',
+            showlegend=False
         )
         
-        # Create figure
+        # Create figure với zoom/pan support
         fig = go.Figure(data=[edge_trace, node_trace],
                        layout=go.Layout(
-                           title=f'HippoRAG Knowledge Graph<br>{graph.vcount()} nodes, {graph.ecount()} edges',
+                           title=dict(
+                               text=f'HippoRAG Knowledge Graph<br>{graph.vcount()} nodes, {graph.ecount()} edges',
+                               x=0.5,
+                               xanchor='center'
+                           ),
                            titlefont_size=16,
                            showlegend=True,
                            hovermode='closest',
-                           margin=dict(b=20, l=5, r=5, t=40),
-                           annotations=[dict(
-                               text="Interactive HippoRAG Visualization",
-                               showarrow=False,
-                               xref="paper", yref="paper",
-                               x=0.005, y=-0.002
-                           )],
-                           xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
-                           yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+                           margin=dict(b=20, l=5, r=5, t=60),
+                           xaxis=dict(
+                               showgrid=False, 
+                               zeroline=False, 
+                               showticklabels=False,
+                               # Enable zoom
+                               fixedrange=False
+                           ),
+                           yaxis=dict(
+                               showgrid=False, 
+                               zeroline=False, 
+                               showticklabels=False,
+                               # Enable zoom
+                               fixedrange=False
+                           ),
                            plot_bgcolor='white',
-                           height=800
+                           height=900,
+                           # Add modebar buttons for better interaction
+                           modebar=dict(
+                               orientation='h',
+                               bgcolor='rgba(255,255,255,0.7)'
+                           ),
+                           # Enable dragmode for panning
+                           dragmode='pan'
                        ))
+        
+        # Add legend
+        fig.add_trace(go.Scatter(
+            x=[None], y=[None],
+            mode='markers',
+            marker=dict(size=10, color='#4ECDC4'),
+            showlegend=True,
+            name='Entity Nodes'
+        ))
+        fig.add_trace(go.Scatter(
+            x=[None], y=[None],
+            mode='markers',
+            marker=dict(size=10, color='#95E1D3'),
+            showlegend=True,
+            name='Chunk Nodes'
+        ))
+        fig.add_trace(go.Scatter(
+            x=[None], y=[None],
+            mode='markers',
+            marker=dict(size=10, color='#FFD700'),
+            showlegend=True,
+            name='Query-Relevant'
+        ))
+        
+        # Update config for better large graph handling
+        config = {
+            'scrollZoom': True,  # Enable scroll to zoom
+            'displayModeBar': True,
+            'displaylogo': False,
+            'modeBarButtonsToAdd': ['drawopenpath', 'eraseshape'],
+            'toImageButtonOptions': {
+                'format': 'png',
+                'filename': 'hipporag_graph',
+                'height': 1200,
+                'width': 1600,
+                'scale': 2
+            }
+        }
         
         if output_file:
             if not output_file.endswith('.html'):
                 output_file += '.html'
-            fig.write_html(output_file)
+            fig.write_html(output_file, config=config)
             logger.info(f"Saved interactive visualization to {output_file}")
+            logger.info(f"  🔍 Use scroll wheel to zoom in/out")
+            logger.info(f"  ✋ Click and drag to pan")
+            logger.info(f"  🖱️ Hover over nodes/edges for details")
         else:
-            fig.show()
+            fig.show(config=config)
             
     def _igraph_to_networkx(self, graph: ig.Graph) -> nx.Graph:
         """Convert igraph to NetworkX"""
@@ -468,6 +767,7 @@ class HippoRAGVisualizer:
 # Helper function để sử dụng từ command line
 def visualize_from_hipporag(hipporag_instance, 
                            query: Optional[str] = None,
+                           query_solution = None,
                            output_dir: str = "./visualizations"):
     """
     Main function để visualize từ HippoRAG instance
@@ -478,8 +778,19 @@ def visualize_from_hipporag(hipporag_instance,
         Instance đã được index
     query: str
         Nếu provided, visualize subgraph relevant với query
+    query_solution: QuerySolution hoặc dict
+        Nếu provided, highlight nodes/edges relevant với query từ solution
     output_dir: str
         Thư mục lưu outputs
+        
+    Examples:
+    ---------
+    # Visualize query với highlighting
+    >>> solution = hipporag.qa(query)
+    >>> visualize_from_hipporag(hipporag, query=query, query_solution=solution)
+    
+    # Visualize without query
+    >>> visualize_from_hipporag(hipporag)
     """
     os.makedirs(output_dir, exist_ok=True)
     
@@ -495,12 +806,24 @@ def visualize_from_hipporag(hipporag_instance,
     json_path = os.path.join(output_dir, "knowledge_graph.json")
     visualizer.export_graph_json(json_path)
     
+    # Extract highlight info from query_solution if provided
+    highlight_nodes = None
+    highlight_edges = None
+    if query_solution:
+        highlight_nodes, highlight_edges = visualizer.extract_query_relevant_nodes(query_solution)
+        logger.info(f"Highlighting {len(highlight_nodes)} nodes and {len(highlight_edges)} edges from query solution")
+    
     # If query provided, visualize relevant subgraph
-    if query:
+    if query or query_solution:
         logger.info(f"Visualizing subgraph for query: {query}")
-        # TODO: Extract entities from query using NER
-        # For now, use top nodes as example
-        center_nodes = [node[0] for node in top_nodes[:5]]
+        
+        # Determine center nodes
+        if highlight_nodes:
+            # Use highlighted nodes as centers
+            center_nodes = list(highlight_nodes)[:10]  # Limit to 10 centers
+        else:
+            # Fallback to top nodes
+            center_nodes = [node[0] for node in top_nodes[:5]]
         
         html_path = os.path.join(output_dir, "subgraph_interactive.html")
         png_path = os.path.join(output_dir, "subgraph.png")
@@ -509,14 +832,18 @@ def visualize_from_hipporag(hipporag_instance,
             center_nodes=center_nodes,
             max_depth=2,
             output_file=html_path,
-            interactive=True
+            interactive=True,
+            highlight_nodes=highlight_nodes,
+            highlight_edges=highlight_edges
         )
         
         visualizer.visualize_subgraph(
             center_nodes=center_nodes,
             max_depth=2,
             output_file=png_path,
-            interactive=False
+            interactive=False,
+            highlight_nodes=highlight_nodes,
+            highlight_edges=highlight_edges
         )
     else:
         # Visualize overall graph structure (sample)
@@ -534,6 +861,7 @@ def visualize_from_hipporag(hipporag_instance,
         )
     
     logger.info(f"✓ Visualizations saved to {output_dir}")
+    
     
 
 if __name__ == "__main__":

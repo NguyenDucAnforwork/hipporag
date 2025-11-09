@@ -142,8 +142,6 @@ class BaseConfig:
         metadata={"help": "Data type for local embedding model."}
     )
     
-    
-    
     # Graph construction specific attributes
     synonymy_edge_topk: int = field(
         default=2047,

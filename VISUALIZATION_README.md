@@ -1,6 +1,33 @@
 # HippoRAG Knowledge Graph Visualization
 
-Công cụ visualization cho Knowledge Graph được tạo ra bởi HippoRAG, xuất phát từ hàm `index()` trong `HippoRAG.py`.
+Công cụ visualization cho Knowledge Graph được tạo ra bởi HippoRAG### 4. Load từ pre-indexed data
+
+Nếu bạn đã có graph được save trước đó:
+
+```python
+# Load từ directory có embedding stores và graph
+visualizer = HippoRAGVisualizer.from_directory("./outputs/musique")
+
+visualizer.print_statistics()
+visualizer.analyze_node_importance()
+
+# Với large graphs (4000+ nodes), luôn dùng subgraph
+top_nodes = visualizer.analyze_node_importance(top_k=10)
+center_nodes = [node[0] for node in top_nodes[:3]]
+
+visualizer.visualize_subgraph(
+    center_nodes=center_nodes,
+    max_depth=1,  # Keep depth small cho large graphs
+    output_file='./large_graph_sample.html',
+    interactive=True
+)
+```
+
+**⚠️ Lưu ý với large graphs:**
+- KHÔNG visualize full graph (4000+ nodes sẽ rất chậm)
+- Luôn sử dụng `visualize_subgraph()` với `max_depth=1` hoặc `2`
+- Interactive HTML hỗ trợ scroll zoom và pan để navigate
+- Focus vào query-relevant subgraphs thay vì toàn bộ graphtừ hàm `index()` trong `HippoRAG.py`.
 
 ## 🎯 Mục đích
 
@@ -72,7 +99,43 @@ visualizer.visualize_subgraph(
 visualizer.export_graph_json('./viz/graph.json')
 ```
 
-### 3. Load từ working directory
+### 3. Query-focused visualization với highlighting
+
+**Mới!** Highlight nodes/edges relevant với query:
+
+```python
+# Execute query
+query = "How does Alzheimer's affect the hippocampus?"
+query_solution = hippo.qa(query)
+
+# Visualize với highlighting
+visualize_from_hipporag(
+    hippo,
+    query=query,
+    query_solution=query_solution,  # Pass solution để highlight
+    output_dir="./query_viz"
+)
+
+# Hoặc manual highlighting
+highlight_nodes, highlight_edges = visualizer.extract_query_relevant_nodes(query_solution)
+visualizer.visualize_subgraph(
+    center_nodes=list(highlight_nodes)[:10],
+    max_depth=2,
+    output_file='./viz/query_graph.html',
+    interactive=True,
+    highlight_nodes=highlight_nodes,  # Gold color
+    highlight_edges=highlight_edges   # Bold gold edges
+)
+```
+
+**Features:**
+- 🎨 Gold-colored nodes/edges cho query-relevant items
+- 🔍 Readable Vietnamese/English names thay vì hash IDs
+- 🖱️ Scroll zoom và drag pan cho large graphs
+- 📊 Edge weights displayed in hover text
+- 💡 Full content preview in node hover
+
+### 4. Load từ pre-indexed data
 
 Nếu bạn đã có graph được save trước đó:
 
@@ -89,15 +152,19 @@ visualizer.analyze_node_importance()
 
 ### Interactive HTML
 - **Subgraph visualization**: Hiển thị entities và relationships xung quanh center nodes
-- **Hover info**: Chi tiết về mỗi node (name, degree, type)
-- **Interactive**: Zoom, pan, click để explore
+- **Hover info**: Chi tiết về mỗi node (readable name, degree, full content preview)
+- **Interactive**: Scroll zoom, drag pan để explore large graphs
+- **Edge weights**: Hiển thị trong hover text và line width
+- **Query highlighting**: Gold color cho query-relevant nodes/edges
 
 ### Static PNG
 - **High-resolution**: DPI 300 cho publication quality
 - **Color-coded**: 
   - 🔴 Red: Entity nodes
   - 🔷 Teal: Passage nodes  
-  - 🟡 Gold: Center/highlighted nodes
+  - 🟠 Orange: Center nodes
+  - 🟡 Gold: Query-relevant highlighted nodes
+- **Edge highlighting**: Bold gold edges cho query-relevant connections
 
 ### JSON Export
 ```json
